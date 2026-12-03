@@ -228,8 +228,22 @@ class GdbTypeFormatter:
             if force_name is not None:
                 out += " " + force_name
 
-            out += " {\n"
+            fields = []
+            bases = []
             for f in type.fields():
+                if getattr(f, "is_base_class", False):
+                    bases.append(f)
+                else:
+                    fields.append(f)
+
+            # Base classes are written as bases of the generated struct, so inherited members can be
+            # looked up by the parsed expression as usual.
+            for base in bases:
+                pre, post = self._format_type(base.type)
+                out += (": " if base is bases[0] else ", ") + pre + post
+
+            out += " {\n"
+            for f in fields:
                 pre, post = self._format_type(f.type)
                 out += "\n".join("  " + x for x in pre.splitlines())
 

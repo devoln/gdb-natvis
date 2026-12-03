@@ -47,8 +47,10 @@ try:
     def convert_clang_to_gdb_type(t: cindex.Type) -> gdb.Type:
         if t.kind == TypeKind.POINTER:
             return convert_clang_to_gdb_type(t.get_pointee()).pointer()
-        if t.kind == TypeKind.CHAR_S:
-            return gdb.lookup_type("char")
+        if t.kind in (TypeKind.VOID, TypeKind.BOOL, TypeKind.CHAR_S, TypeKind.CHAR_U, TypeKind.SCHAR, TypeKind.UCHAR,
+                       TypeKind.SHORT, TypeKind.USHORT, TypeKind.INT, TypeKind.UINT, TypeKind.LONG, TypeKind.ULONG,
+                       TypeKind.LONGLONG, TypeKind.ULONGLONG, TypeKind.FLOAT, TypeKind.DOUBLE, TypeKind.LONGDOUBLE):
+            return gdb.lookup_type(t.spelling)
         else:
             raise ParserError("Unhandled pointer type!", t.kind, t.spelling)
 
@@ -112,7 +114,17 @@ try:
                 else:
                     base_val = self.get_value(base_ref)
 
-                return base_val[expr_cursor.spelling]
+                # Clang qualifies a member with the synthetic type it parsed, and names an anonymous struct or
+                # union after its location in that type. GDB has no such member: the fields of an anonymous
+                # member belong to the enclosing object, so the lookup continues one level up instead.
+                spelling = expr_cursor.spelling.rsplit("::", 1)[-1]
+                if not spelling or spelling.startswith("("):
+                    return base_val
+
+                if base_val.type.code == gdb.TYPE_CODE_PTR:
+                    base_val = base_val.dereference()
+
+                return base_val[spelling]
             elif expr_cursor.kind == CursorKind.BINARY_OPERATOR:
                 children = expr_cursor.get_children()
                 left = next(children)
@@ -121,6 +133,14 @@ try:
                 op = self.get_binary_op(expr_cursor)
                 left_val = self.get_value(left)
                 right_val = self.get_value(right)
+                if left_val is None or right_val is None:
+                    # The null pointer literal is not a value, only a comparison against it makes sense
+                    null_val = right_val if left_val is None else left_val
+                    if op == "==":
+                        return null_val == 0
+                    if op == "!=":
+                        return null_val != 0
+                    return None
                 if op == "==":
                     return left_val == right_val
                 elif op == "!=":
@@ -150,7 +170,13 @@ try:
                 elif op == "<<":
                     return left_val << right_val
                 elif op == ">>":
-                    return left_val << right_val
+                    return left_val >> right_val
+                elif op == "&":
+                    return left_val & right_val
+                elif op == "|":
+                    return left_val | right_val
+                elif op == "^":
+                    return left_val ^ right_val
                 else:
                     raise ParserError("Unhandled binary operator!", op)
             elif expr_cursor.kind == CursorKind.UNARY_OPERATOR or expr_cursor.kind == CursorKind.CXX_UNARY_EXPR:
@@ -177,8 +203,10 @@ try:
                     val = val[0:-1]
                 return float(val)
             elif expr_cursor.kind == CursorKind.INTEGER_LITERAL:
-                val = self.get_cursor_text(expr_cursor)
-                return int(val)
+                val = self.get_cursor_text(expr_cursor).replace("'", "")
+                return int(val, 0)
+            elif expr_cursor.kind == CursorKind.CXX_NULL_PTR_LITERAL_EXPR:
+                return None
             elif expr_cursor.kind == CursorKind.ARRAY_SUBSCRIPT_EXPR:
                 children = expr_cursor.get_children()
                 base = next(children)
@@ -195,6 +223,14 @@ try:
                 result_val = result_ptr.cast(base_val.type).dereference()
 
                 return result_val
+            elif expr_cursor.kind in (CursorKind.CXX_FUNCTIONAL_CAST_EXPR, CursorKind.CXX_STATIC_CAST_EXPR, CursorKind.CXX_REINTERPRET_CAST_EXPR):
+                gdb_t = convert_clang_to_gdb_type(expr_cursor.type.get_canonical())
+                # A functional cast refers to its type first and only then to the value it casts
+                children = list(expr_cursor.get_children())
+                if children and children[0].kind == CursorKind.TYPE_REF:
+                    children = children[1:]
+                target_val = self.get_value(children[0])
+                return target_val.cast(gdb_t)
             elif expr_cursor.kind == CursorKind.CSTYLE_CAST_EXPR:
                 gdb_t = convert_clang_to_gdb_type(expr_cursor.type.get_canonical())
                 target_val_expr = next(expr_cursor.get_children())
@@ -208,6 +244,16 @@ try:
 
     def _get_content(c_type_name: str, c_type: str, expr: str) -> str:
         template = """
+typedef __INT8_TYPE__ int8_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __INT16_TYPE__ int16_t;
+typedef __UINT16_TYPE__ uint16_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINT64_TYPE__ uint64_t;
+typedef __SIZE_TYPE__ size_t;
+
 {base}
 
 struct _GdbNatvisType : {type_name} {{

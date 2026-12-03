@@ -347,7 +347,17 @@ class AddNatvis(gdb.Command):
         return gdb.COMPLETE_FILENAME
 
 
+_natvis_printers_registered = False
+
+
 def add_natvis_printers():
+    global _natvis_printers_registered
+
+    # The same init file can be sourced twice: by the user's ~/.gdbinit and by a
+    # debug session that does not know about it. GDB refuses the second one.
+    if _natvis_printers_registered:
+        return
+
     if os.environ.get("GDB_NATVIS_DEBUG") is not None:
         import pydevd as pydevd
         pydevd.settrace('localhost', port=41879, stdoutToServer=True, stderrToServer=True, suspend=False)
@@ -357,3 +367,4 @@ def add_natvis_printers():
 
     AddNatvis()
     gdb_printing.register_pretty_printer(None, NatvisPrettyPrinter("Natvis"))
+    _natvis_printers_registered = True

@@ -32,6 +32,18 @@ files. This will obviously not work in all cases so this also adds a `add-nativs
 This command can be called with the path to one or more `.natvis` files which will then be loaded and used by subsequent
 pretty printing operations.
 
+## LLDB
+The same natvis files work in LLDB, which is the debugger of the editors on Linux and macOS. LLDB loads python
+formatters instead of pretty printers, so the XML side is shared and only the values and the expressions are LLDB
+specific:
+```
+command script import /path/to/gdb-natvis/src/lldb_natvis.py
+natvis add /path/to/visualizers.natvis
+```
+`natvis add` accepts files and directories, and the files next to the modules of the program are found automatically.
+The display strings and the children of the matching types are registered when a natvis file is loaded, for the type
+itself and for every name it is a typedef of.
+
 ## Supported Features
 This already supports a wide array of features available in the Natvis system:
 - Type name matching with template parameters (including wildcards)

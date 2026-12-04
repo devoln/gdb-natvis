@@ -389,6 +389,11 @@ class NatvisManager:
         self.loaded_files = set()
 
     def load_natvis_file(self, path):
+        # The same file reaches this twice: the session record names it relative
+        # to the project root, and the search next to the type's source file
+        # finds it through the program's directory, so the string can carry a
+        # `dir/..` that joins to the same file. Compare the real files.
+        path = os.path.realpath(path)
         if path in self.loaded_files:
             return  # Avoid loading the same file more than once
         self.loaded_files.add(path)

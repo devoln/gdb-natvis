@@ -267,6 +267,35 @@ def is_natvis_taget(val: gdb.Value) -> bool:
 
 NATVIS_MANAGER = natvis.NatvisManager()
 
+# The source file of a type name, or None when the name is not a global
+# symbol.  The lookup is cached: asking for a name that does not exist scans
+# every symbol table, and most types have no .natvis of their own.
+_TYPE_FILES = {}
+
+
+def type_file(name: str):
+    """The file a type is declared in, so a .natvis beside it can be found.
+
+    A global lookup answers at once, while the context-aware one walked every
+    symbol table and cost a third of a second per unknown name, which is what
+    made stepping in a GDB session slow: every value the panel asks about goes
+    through this printer first."""
+    if name in _TYPE_FILES:
+        return _TYPE_FILES[name]
+
+    filename = None
+
+    try:
+        symbol = gdb.lookup_global_symbol(name)
+    except Exception:
+        symbol = None
+
+    if symbol is not None and getattr(symbol, "symtab", None) is not None:
+        filename = symbol.symtab.filename
+
+    _TYPE_FILES[name] = filename
+    return filename
+
 
 class NatvisPrettyPrinter(PrettyPrinter):
     def __init__(self, name, subprinters=None):
@@ -301,18 +330,17 @@ class NatvisPrettyPrinter(PrettyPrinter):
 
             template_type = gdb_to_template_type(val_type)
 
-            symbol = gdb.lookup_symbol(get_type_name_or_tag(val_type))
+            # A document that is already loaded answers first.  The file of the
+            # type is only needed when none of them knows it, because that is
+            # when a .natvis next to its source could still add one.
+            natvis_type = find_valid_type(self.type_manager, NATVIS_MANAGER.lookup_types(template_type), val)
 
-            if symbol is None or symbol[0] is None:
-                # Hmm, basic type has no symbol table entry. Hopefully the type manager already loaded the right
-                # document for this
-                filename = None
-            else:
-                symbtab = symbol[0].symtab
+            if natvis_type is None:
+                filename = type_file(get_type_name_or_tag(val_type))
 
-                filename = symbtab.filename
-
-            natvis_type = find_valid_type(self.type_manager, NATVIS_MANAGER.lookup_types(template_type, filename), val)
+                if filename is not None:
+                    natvis_type = find_valid_type(
+                        self.type_manager, NATVIS_MANAGER.lookup_types(template_type, filename), val)
 
             if natvis_type is None:
                 return None
@@ -322,6 +350,125 @@ class NatvisPrettyPrinter(PrettyPrinter):
             exc_type, exc_value, exc_tb = sys.exc_info()
             logger.log_message("".join(traceback.format_exception(type(e), e, exc_tb)))
             return None
+
+
+# Set while a summary is being built, so that asking GDB for the printer of a
+# member does not come back here and recurse.
+_summarizing = False
+
+# How much of a member list a summary shows before it stops.
+_SUMMARY_MEMBERS = 3
+_SUMMARY_TEXT = 32
+
+
+def _brief(value: gdb.Value) -> str:
+    """The shortest text that still says what VALUE holds."""
+    code = value.type.strip_typedefs().code
+
+    if code in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION, gdb.TYPE_CODE_ARRAY):
+        other = gdb.default_visualizer(value)
+
+        if other is not None and not isinstance(other, Summary):
+            try:
+                text = str(other.to_string())
+            except Exception:
+                text = ""
+
+            if text:
+                return text if len(text) <= _SUMMARY_TEXT else text[: _SUMMARY_TEXT - 2] + ".."
+
+        return "{...}"
+
+    try:
+        text = value.format_string(raw=True, styling=False)
+    except Exception:
+        return "?"
+
+    return text if len(text) <= _SUMMARY_TEXT else text[: _SUMMARY_TEXT - 2] + ".."
+
+
+class Summary(gdb.ValuePrinter):
+    """One line of members for a struct, the way LLDB shows it."""
+
+    def __init__(self, value: gdb.Value):
+        self.value = value
+
+    def to_string(self):
+        global _summarizing
+
+        if _summarizing:
+            return ""
+
+        _summarizing = True
+
+        try:
+            parts = []
+
+            for field in self.value.type.strip_typedefs().fields():
+                if not hasattr(field, "bitpos") or field.name is None:
+                    continue
+
+                try:
+                    parts.append("%s:%s" % (field.name, _brief(self.value[field])))
+                except Exception:
+                    continue
+
+                if len(parts) >= _SUMMARY_MEMBERS:
+                    parts.append("...")
+                    break
+
+            return "{" + ", ".join(parts) + "}"
+        finally:
+            _summarizing = False
+
+    def children(self):
+        """The same expansion GDB's default printer offers: one child per
+        field, which is what a client lists when the entry is opened."""
+        for field in self.value.type.strip_typedefs().fields():
+            if hasattr(field, "bitpos") and field.name is not None:
+                yield (field.name, self.value[field])
+
+
+class DapSummaryPrinter(gdb.printing.PrettyPrinter):
+    """Gives a struct a value in a DAP session.
+
+    GDB's DAP prints the members of a struct as children but sends an empty
+    string as the value itself, so a client shows `Font =` with nothing after
+    it until the entry is opened.  LLDB sends `{mRenderer:0x..., ...}` for the
+    same value.
+
+    Every other printer wins: GDB is asked which one it would use, so natvis,
+    the standard library printers and a project's own printers keep their
+    text.  Only a CLI session is left alone entirely, because there the value
+    is the expansion a person reads."""
+
+    def __init__(self):
+        super().__init__("NatvisDapSummary")
+
+    def __call__(self, value: gdb.Value):
+        global _summarizing
+
+        if _summarizing or "gdb.dap" not in sys.modules:
+            return None
+
+        code = value.type.strip_typedefs().code
+
+        if code not in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
+            return None
+
+        _summarizing = True
+
+        try:
+            other = gdb.default_visualizer(value)
+        except Exception:
+            other = None
+        finally:
+            _summarizing = False
+
+        if other is not None and not isinstance(other, Summary):
+            return None
+
+        return Summary(value)
 
 
 class AddNatvis(gdb.Command):
@@ -367,4 +514,5 @@ def add_natvis_printers():
 
     AddNatvis()
     gdb_printing.register_pretty_printer(None, NatvisPrettyPrinter("Natvis"))
+    gdb_printing.register_pretty_printer(None, DapSummaryPrinter(), replace=True)
     _natvis_printers_registered = True

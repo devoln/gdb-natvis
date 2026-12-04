@@ -32,8 +32,6 @@ MANAGER = natvis.NatvisManager()
 DEBUGGER = None
 _REGEXES = set()
 _DISCOVERED = False
-_ALIASES = None
-_ALIAS_SIGNATURE = None
 
 _SKIPPED_DIRS = {"out", "build", "vendor", ".git", "node_modules", "cache", "no-git"}
 
@@ -120,7 +118,15 @@ def _type_regex(type_name):
         elif token == "*":
             pieces.append(".+")
         else:
-            pieces.append(_escape_regex(token))
+            # A template argument prints as an integer with its suffix: MSVC
+            # writes 4 where LLDB writes 4UL, and the natvis file is written
+            # for MSVC, so the suffix of an integer is optional here.
+            digits = re.match(r"^(\d+)(.*)$", token)
+            if digits:
+                pieces.append(digits.group(1) + "[uUlL]*" +
+                              _escape_regex(digits.group(2)))
+            else:
+                pieces.append(_escape_regex(token))
     return "^" + "".join(pieces) + "$"
 
 
@@ -129,58 +135,18 @@ def _escape_regex(text):
     return re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", text)
 
 
-def _collect_aliases():
-    """Maps the canonical names of the loaded types to the names they appear under."""
-    global _ALIASES, _ALIAS_SIGNATURE
-    debugger = _debugger()
-    if debugger is None:
-        return {}
-
-    signature = (debugger.GetNumTargets(), tuple(
-        target.GetNumModules() for target in (debugger.GetTargetAtIndex(index)
-                                             for index in range(debugger.GetNumTargets()))))
-    if _ALIASES is not None and signature == _ALIAS_SIGNATURE:
-        return _ALIASES
-
-    aliases = {}
-    for target_index in range(debugger.GetNumTargets()):
-        target = debugger.GetTargetAtIndex(target_index)
-        for module_index in range(target.GetNumModules()):
-            module = target.GetModuleAtIndex(module_index)
-            types = module.GetTypes()
-            for type_index in range(types.GetSize()):
-                sbtype = types.GetTypeAtIndex(type_index)
-                canonical = sbtype.GetCanonicalType().GetName()
-                name = sbtype.GetName()
-                if canonical and name:
-                    aliases.setdefault(canonical, set()).add(name)
-    _ALIASES = aliases
-    _ALIAS_SIGNATURE = signature
-    return aliases
-
-
-def _alias_names(natvis_type):
-    """The names of the loaded types that have the natvis type as their own type."""
-    names = set()
-    for canonical, aliases in _collect_aliases().items():
-        try:
-            template_type = templates.parse_template_type(canonical)
-        except Exception:
-            continue
-        if natvis_type.template_type.matches(template_type):
-            names.update(aliases)
-    return names
-
-
+# LLDB applies a summary and the synthetic children registered for a canonical
+# type to every typedef that resolves to it, so the loaded types are not
+# enumerated here. Here that scan materialized every type of the target and
+# delayed a launch by eight seconds.
 def _register_type(natvis_type):
     debugger = _debugger()
     if debugger is None:
         return
 
-    # A type appears under its own name and under every name it is an alias of,
-    # and LLDB matches the summary and the synthetic children by that name.
+    # The natvis name is what LLDB matches; a typedef of the same type is
+    # reached through its canonical type, so no alias table is built here.
     names = {str(natvis_type.template_type)}
-    names.update(_alias_names(natvis_type))
 
     interpreter = debugger.GetCommandInterpreter()
     for name in sorted(names):

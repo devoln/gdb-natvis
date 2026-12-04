@@ -764,12 +764,13 @@ class NatvisCommand:
             result.PutCString("natvis: usage: natvis add <file-or-directory>...")
             return
         if args[0] == "add":
+            # A directory is searched recursively, so a project names its root
+            # and every file under it is loaded, including the ones added or
+            # renamed since the session entry was generated.
             for path in args[1:]:
                 if os.path.isdir(path):
-                    for child in sorted(os.listdir(path)):
-                        child_path = os.path.join(path, child)
-                        if os.path.isfile(child_path) and child_path.endswith(".natvis"):
-                            add_natvis_file(child_path)
+                    for found in natvis.natvis_files_in(path):
+                        add_natvis_file(found)
                 else:
                     add_natvis_file(path)
             # A launch loads the files before the target exists, and only then

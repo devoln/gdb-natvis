@@ -9,6 +9,26 @@ import logger
 import templates
 
 
+# A project keeps its visualizers next to the code that declares the types, so
+# a scan starts at the project root. These directories never hold one, and
+# walking them would read a build tree of thousands of files.
+SKIP_DIRS = {"out", "build", ".git", ".cache", "node_modules", "__pycache__"}
+
+
+def natvis_files_in(directory: str) -> List[str]:
+    """Every .natvis file under DIRECTORY, in a stable order."""
+    found = []
+
+    for root, dirs, files in os.walk(directory):
+        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+
+        for name in sorted(files):
+            if name.endswith(".natvis"):
+                found.append(os.path.join(root, name))
+
+    return found
+
+
 class NatvisException(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)

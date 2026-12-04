@@ -477,15 +477,25 @@ class AddNatvis(gdb.Command):
         super().__init__("add-natvis", gdb.COMMAND_USER)
 
     def invoke(self, argument: str, from_tty: bool) -> None:
+        """Loads the .natvis files named on the command line.
+
+        A directory is searched recursively, so a project can name its root
+        once instead of listing every file it has today: a file that is added
+        or renamed afterwards is found by the next session."""
         args = gdb.string_to_argv(argument)
 
         if len(args) <= 0:
-            print("Usage: add-nativs filename...")
+            print("Usage: add-natvis <file-or-directory>...")
             return
 
-        for file in args:
-            global NATVIS_MANAGER
-            NATVIS_MANAGER.load_natvis_file(file)
+        global NATVIS_MANAGER
+
+        for path in args:
+            if os.path.isdir(path):
+                for found in natvis.natvis_files_in(path):
+                    NATVIS_MANAGER.load_natvis_file(found)
+            else:
+                NATVIS_MANAGER.load_natvis_file(path)
 
     def dont_repeat(self) -> bool:
         return True

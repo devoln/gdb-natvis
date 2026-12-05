@@ -25,6 +25,8 @@ else:
 end
 ```
 
+The printers also resolve dynamic types without any natvis entry: a pointer or reference whose declared type is a base class expands to the members of the real class, the way MSVC does. `set print object on` is still what makes the console show the same value.
+
 This will automatically try to load natvis files if GDB tries to pretty-print a type. The auto-discovery of natvis
 files works by determining the file of the type being printed and then examining every parent directory for `.natvis`
 files. This will obviously not work in all cases so this also adds a `add-nativs` command to GDB.

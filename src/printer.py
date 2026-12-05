@@ -248,6 +248,106 @@ def find_valid_type(type_manager: TypeManager, iter: Iterator[natvis.NatvisTypeI
     return None
 
 
+def polymorphic_type(value: gdb.Value) -> Optional[gdb.Type]:
+    """The most derived class of a value whose declared type is a base class.
+
+    A debugger resolves the vptr itself: MSVC shows the members of the real
+    class behind a `Base*` without a natvis entry, and GDB does the same in the
+    console once `set print object on` is set.  The variable tree of an editor
+    is built from the declared type instead, so the printer below is what puts
+    the derived object there.
+
+    Returns None for anything that is not a class behind a base: a non-class
+    value, an object without a vptr, or a value whose dynamic type is its own.
+    """
+    try:
+        static_type = value.type.strip_typedefs()
+
+        if static_type.code not in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
+            return None
+
+        if value.address is None:
+            return None
+
+        dynamic_type = value.dynamic_type
+    except Exception:
+        return None
+
+    if dynamic_type is None:
+        return None
+
+    dynamic_type = dynamic_type.strip_typedefs()
+
+    if dynamic_type == static_type:
+        return None
+
+    return dynamic_type
+
+
+class DynamicPrinter(gdb.ValuePrinter):
+    """Lists the members of the real class behind a base class handle.
+
+    The class name in `to_string` is what says that the declared type of a
+    handle is not the real one; `children` expands the object itself.  Clients
+    ask for the children of a pointer's target through this printer, which is
+    what makes the derived members appear in the variable panel.
+    """
+
+    def __init__(self, value: gdb.Value, dynamic_type: gdb.Type):
+        self.value = value
+        self.dynamic_type = dynamic_type
+        self.object = value.address.cast(dynamic_type.pointer()).dereference()
+
+    def to_string(self) -> str:
+        # The members are the children of this value, which GDB prints after
+        # the string in a console expression; naming the class here is what
+        # says that the declared type of the handle is not the real one.
+        return "(%s)" % get_type_name_or_tag(self.dynamic_type)
+
+    def _members(self, value: gdb.Value):
+        """The fields of VALUE, with base class subobjects flattened.
+
+        A base class of a polymorphic object has the same dynamic type as the
+        object itself, so yielding the subobject would make the tree repeat
+        the whole object under it.  Its members belong to the object instead,
+        which is also how a person reads a class hierarchy.
+        """
+        for field in value.type.fields():
+            if not hasattr(field, "bitpos"):
+                continue
+
+            try:
+                if field.is_base_class:
+                    yield from self._members(value[field])
+                else:
+                    yield (field.name or "<anonymous>"), value[field]
+            except Exception:
+                continue
+
+    def children(self):
+        yield from self._members(self.object)
+
+
+class PolymorphicPrinter(gdb.printing.PrettyPrinter):
+    """Shows the derived members of every polymorphic object.
+
+    It is registered after the natvis printers, so an explicit visualizer of
+    the declared type wins, and before the DAP summary printer, so the tree
+    gets the derived members rather than the fields of the base.
+    """
+
+    def __init__(self):
+        super().__init__("Polymorphic")
+
+    def __call__(self, value: gdb.Value):
+        dynamic_type = polymorphic_type(value)
+
+        if dynamic_type is None:
+            return None
+
+        return DynamicPrinter(value, dynamic_type)
+
+
 def is_natvis_taget(val: gdb.Value) -> bool:
     t = val.type.strip_typedefs()
 
@@ -524,5 +624,6 @@ def add_natvis_printers():
 
     AddNatvis()
     gdb_printing.register_pretty_printer(None, NatvisPrettyPrinter("Natvis"))
+    gdb_printing.register_pretty_printer(None, PolymorphicPrinter())
     gdb_printing.register_pretty_printer(None, DapSummaryPrinter(), replace=True)
     _natvis_printers_registered = True

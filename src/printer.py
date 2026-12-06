@@ -66,7 +66,27 @@ class NatvisPrinter:
 
     def _get_value(self, expression, convert_func=None, **kwargs: str):
         replaced = self.instance.replace_vars(expression, **kwargs)
-        val = parser.evaluate_expression(self.val, self.c_type_name, self.c_type, replaced)
+        # Evaluating a natvis expression must not run the program: GDB falls
+        # back to calling a method when it cannot read a field, and that call
+        # resumes the inferior, so a stopped session silently runs on.
+        try:
+            may_call = gdb.parameter("may-call-functions")
+        except Exception:
+            may_call = True
+        try:
+            gdb.execute("set may-call-functions off", to_string=True)
+        except Exception:
+            may_call = None
+        try:
+            val = parser.evaluate_expression(self.val, self.c_type_name, self.c_type, replaced)
+        except Exception:
+            val = None
+        finally:
+            if may_call is not None:
+                try:
+                    gdb.execute("set may-call-functions %s" % ("on" if may_call else "off"), to_string=True)
+                except Exception:
+                    pass
         if val is not None:
             if convert_func is not None:
                 try:
@@ -102,8 +122,14 @@ class NatvisPrinter:
         return self._get_natvis_type_display_string(self.type)
 
     def children(self):
-        yield "[display string]", gdb.Value(self.to_string()).cast(gdb.lookup_type("char").pointer())
+        # MI needs a synthetic child for DisplayString. DAP uses to_string()
+        # directly. Casting a debugger-owned string to char* allocates memory
+        # in the inferior, which can resume it during a hover or expansion.
+        if "gdb.dap" not in sys.modules:
+            yield "[display string]", gdb.Value(self.to_string()).cast(gdb.lookup_type("char").pointer())
+        yield from self.expanded_children()
 
+    def expanded_children(self):
         if self.type.expand_items is None:
             return
 
@@ -128,13 +154,7 @@ class NatvisPrinter:
             visualizer = gdb.default_visualizer(item)
             if visualizer is not None:
                 if isinstance(visualizer, NatvisPrinter):
-                    first = True
-                    for name, val in visualizer.children():
-                        if first:
-                            # Remove the display string child since that only exists for fixing the MI issues
-                            first = False
-                            continue
-                        yield name, val
+                    yield from visualizer.expanded_children()
                 else:
                     try:
                         yield from visualizer.children()
@@ -284,6 +304,31 @@ def polymorphic_type(value: gdb.Value) -> Optional[gdb.Type]:
     return dynamic_type
 
 
+def member_fields(value: gdb.Value):
+    """The fields of VALUE, with base class subobjects flattened.
+
+    A base class of a polymorphic object has the same dynamic type as the
+    object itself, so yielding the subobject would make the tree repeat the
+    whole object under it.  Its members belong to the object instead, which is
+    also how a person reads a class hierarchy.
+    """
+    for field in value.type.fields():
+        if not hasattr(field, "bitpos"):
+            continue
+        # The vtable pointer is debugger bookkeeping, not a member a person
+        # reads; a base subobject only repeats it.
+        if field.name and field.name.startswith("_vptr"):
+            continue
+
+        try:
+            if field.is_base_class:
+                yield from member_fields(value[field])
+            else:
+                yield (field.name or "<anonymous>"), value[field]
+        except Exception:
+            continue
+
+
 class DynamicPrinter(gdb.ValuePrinter):
     """Lists the members of the real class behind a base class handle.
 
@@ -304,28 +349,82 @@ class DynamicPrinter(gdb.ValuePrinter):
         # says that the declared type of the handle is not the real one.
         return "(%s)" % get_type_name_or_tag(self.dynamic_type)
 
-    def _members(self, value: gdb.Value):
-        """The fields of VALUE, with base class subobjects flattened.
+    def children(self):
+        yield from member_fields(self.object)
 
-        A base class of a polymorphic object has the same dynamic type as the
-        object itself, so yielding the subobject would make the tree repeat
-        the whole object under it.  Its members belong to the object instead,
-        which is also how a person reads a class hierarchy.
-        """
-        for field in value.type.fields():
-            if not hasattr(field, "bitpos"):
-                continue
 
-            try:
-                if field.is_base_class:
-                    yield from self._members(value[field])
-                else:
-                    yield (field.name or "<anonymous>"), value[field]
-            except Exception:
-                continue
+class StructPointerPrinter(gdb.ValuePrinter):
+    """Lists the members of a struct a pointer points at, without a wrapper.
+
+    GDB's variable tree puts the target of a pointer under a child named
+    `value`, so a pointer member is one level deeper than the object it points
+    at.  A printer for the pointer itself gives the client the members
+    directly, the way an object of that type would be shown.  When the target
+    has its own visualizer (natvis, a standard library printer), its children
+    are kept instead of the raw fields.
+    """
+
+    def __init__(self, value: gdb.Value, target: gdb.Value, dynamic_type):
+        self.value = value
+        self.target = target
+        self.dynamic_type = dynamic_type
+
+    def to_string(self) -> str:
+        try:
+            text = "0x%x" % int(self.value)
+        except Exception:
+            return "?"
+
+        # The class name says what the declared type of the pointer does not:
+        # the members below belong to the real class, not to the base.
+        if self.dynamic_type is not None:
+            return "(%s) %s" % (get_type_name_or_tag(self.dynamic_type), text)
+
+        return text
 
     def children(self):
-        yield from self._members(self.object)
+        if self.dynamic_type is not None:
+            yield from DynamicPrinter(self.target, self.dynamic_type).children()
+            return
+
+        visualizer = gdb.default_visualizer(self.target)
+
+        if (visualizer is not None and hasattr(visualizer, "children") and
+                not isinstance(visualizer, Summary)):
+            yield from visualizer.children()
+            return
+
+        yield from member_fields(self.target)
+
+
+class StructPointer(gdb.printing.PrettyPrinter):
+    """Matches a pointer to a struct or union."""
+
+    def __init__(self):
+        super().__init__("StructPointer")
+
+    def __call__(self, value: gdb.Value):
+        try:
+            pointer_type = value.type.strip_typedefs()
+
+            if pointer_type.code != gdb.TYPE_CODE_PTR:
+                return None
+
+            target_type = pointer_type.target().strip_typedefs()
+
+            if target_type.code not in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION):
+                return None
+
+            target = value.dereference()
+
+            if target.address is None:
+                return None
+
+            dynamic_type = polymorphic_type(target)
+        except Exception:
+            return None
+
+        return StructPointerPrinter(value, target, dynamic_type)
 
 
 class PolymorphicPrinter(gdb.printing.PrettyPrinter):
@@ -507,6 +606,8 @@ class Summary(gdb.ValuePrinter):
             for field in self.value.type.strip_typedefs().fields():
                 if not hasattr(field, "bitpos") or field.name is None:
                     continue
+                if field.name.startswith("_vptr"):
+                    continue
 
                 try:
                     parts.append("%s:%s" % (field.name, _brief(self.value[field])))
@@ -522,11 +623,14 @@ class Summary(gdb.ValuePrinter):
             _summarizing = False
 
     def children(self):
-        """The same expansion GDB's default printer offers: one child per
-        field, which is what a client lists when the entry is opened."""
-        for field in self.value.type.strip_typedefs().fields():
-            if hasattr(field, "bitpos") and field.name is not None:
-                yield (field.name, self.value[field])
+        """The fields of the object, with base class subobjects flattened.
+
+        A base class subobject of a polymorphic object has the dynamic type of
+        the whole object, so expanding it lists every member a second time.
+        GDB's default expansion lists the inherited members in place instead,
+        which is what a person reads; this is the same list, once.
+        """
+        yield from member_fields(self.value)
 
 
 class DapSummaryPrinter(gdb.printing.PrettyPrinter):
@@ -625,5 +729,6 @@ def add_natvis_printers():
     AddNatvis()
     gdb_printing.register_pretty_printer(None, NatvisPrettyPrinter("Natvis"))
     gdb_printing.register_pretty_printer(None, PolymorphicPrinter())
+    gdb_printing.register_pretty_printer(None, StructPointer())
     gdb_printing.register_pretty_printer(None, DapSummaryPrinter(), replace=True)
     _natvis_printers_registered = True

@@ -108,9 +108,9 @@ class NatvisPrinter:
                 display_args = []
                 for code in string.parser.code_parts:
                     code_val = self._get_value(code.base_expression)
-                    visualizer = gdb.default_visualizer(code_val)
-                    if visualizer is not None and isinstance(visualizer, NatvisPrinter):
-                        # If this is again a natvis visualizer we can enforce the usage of the DisplayString option
+                    visualizer = gdb.default_visualizer(code_val) if isinstance(code_val, gdb.Value) else None
+                    if isinstance(visualizer, (NatvisPrinter, StructPointerPrinter)):
+                        # A display string needs the summary, without expanding pointer children.
                         display_args.append(visualizer.to_string())
                     else:
                         display_args.append(str(code_val))
@@ -151,6 +151,8 @@ class NatvisPrinter:
     def _expand_expanded_item(self, item: natvis.ExpandExpandedItem):
         if self.check_condition(item.condition):
             item = self._get_value(item.expression)
+            if not isinstance(item, gdb.Value):
+                return
             visualizer = gdb.default_visualizer(item)
             if visualizer is not None:
                 if isinstance(visualizer, NatvisPrinter):

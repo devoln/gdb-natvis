@@ -155,6 +155,9 @@ class GdbTypeFormatter:
         for f in t.fields():
             field_t: gdb.Type = f.type
 
+            if t.code in (gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION) and not hasattr(f, "bitpos"):
+                # Static members can be declared with an incomplete type, including the enclosing class.
+                field_t = field_t.pointer()
             self._process_type(parent_type, field_t, agg, f.name is None)
 
     def _build_type_graph(self, agg: TypeAggregator):
@@ -245,6 +248,8 @@ class GdbTypeFormatter:
             out += " {\n"
             for f in fields:
                 pre, post = self._format_type(f.type)
+                if not hasattr(f, "bitpos"):
+                    pre = "static " + pre
                 out += "\n".join("  " + x for x in pre.splitlines())
 
                 out += (" " + f.name if f.name is not None else "") + post + ";\n"
@@ -265,7 +270,7 @@ class GdbTypeFormatter:
             return target_pre, target_post + "[" + str(size) + "]"
         elif type.code == gdb.TYPE_CODE_STRUCT or type.code == gdb.TYPE_CODE_UNION:
             return self._format_struct(type, force_name)
-        elif type.code == gdb.TYPE_CODE_TYPEDEF:
+        elif type.code in (gdb.TYPE_CODE_TYPEDEF, gdb.TYPE_CODE_ENUM):
             return self._format_type(type.target(), force_name)
         elif type.code == gdb.TYPE_CODE_FUNC:
             pre = "".join(self._format_type(type.target())) + "("

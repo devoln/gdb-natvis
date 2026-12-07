@@ -122,6 +122,8 @@ try:
                     return base_val
 
                 if base_val.type.code == gdb.TYPE_CODE_PTR:
+                    if int(base_val) == 0:
+                        raise gdb.MemoryError("Cannot read a member through a null pointer")
                     base_val = base_val.dereference()
 
                 return base_val[spelling]

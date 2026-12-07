@@ -332,6 +332,17 @@ class Value:
         value = sbvalue.GetValue()
         if value:
             return value
+        # Without a library formatter, an integral atomic still has its scalar
+        # storage in DWARF. Read it directly so the inferior stays stopped.
+        canonical = sbvalue.GetType().GetCanonicalType()
+        if re.match(r"^std::(?:__\w+::)?atomic<", canonical.GetName() or ""):
+            if _is_integer(canonical.GetTemplateArgumentType(0).GetCanonicalType()):
+                raw = sbvalue.GetNonSyntheticValue()
+                stored = raw.GetChildMemberWithName("_M_i")  # libstdc++
+                if not stored.IsValid():
+                    stored = raw.GetChildMemberWithName("__a_").GetChildMemberWithName("__a_value")  # libc++
+                if stored.IsValid() and stored.GetValue() is not None:
+                    return stored.GetValue()
         if sbvalue.GetNumChildren() > 0:
             # A struct has no value of its own; show its members as natvis
             # does for an object in a display string.
